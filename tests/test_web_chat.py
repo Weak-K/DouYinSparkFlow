@@ -6,6 +6,7 @@ from core.web_chat import (
     SEARCH_RESULT_SELECTOR,
     SEARCH_RESULT_TITLE_SELECTOR,
     AmbiguousTargetError,
+    LoginExpiredError,
     TargetNotFoundError,
     UserInfoCollector,
     collect_web_chat_conversation_names,
@@ -380,6 +381,25 @@ class WebChatSelectionTests(unittest.IsolatedAsyncioTestCase):
                 await select_web_chat_target(page, "ʚ繁花ɞ🌸")
 
         self.assertFalse(page.items[0].clicked)
+
+    async def test_login_page_is_reported_as_expired_login(self):
+        class LoginPage(FakeWebChatPage):
+            def __init__(self):
+                super().__init__([])
+
+            def locator(self, selector):
+                if selector.startswith("text="):
+                    has_prompt = "扫码登录" in selector
+                    return FakeConversationList([FakeTitle("扫码登录")] if has_prompt else [])
+                if selector.startswith("input"):
+                    return FakeSearchUnavailable()
+                return FakeConversationList([])
+
+        page = LoginPage()
+
+        with patch("core.web_chat.SEARCH_CONTROL_APPEAR_TIMEOUT_MS", 1):
+            with self.assertRaises(LoginExpiredError):
+                await select_web_chat_target(page, "ʚ繁花ɞ🌸")
 
     async def test_reports_target_missing_only_after_search_control_was_available(self):
         page = FakeSearchPage([])

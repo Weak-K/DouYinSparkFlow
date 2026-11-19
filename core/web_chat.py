@@ -29,6 +29,13 @@ SEARCH_INPUT_SELECTORS = (
     'input[placeholder="搜索"]',
     'input[placeholder*="搜索"]',
 )
+# 抖音登录页的可见文案。只在会话列表和搜索框都不存在时才用来判定，
+# 避免把聊天页里偶然出现的“登录”字样误判成未登录。
+LOGIN_PROMPT_SELECTORS = (
+    "text=扫码登录",
+    "text=验证码登录",
+    "text=密码登录",
+)
 # 只在搜索条目的完整标题上匹配；高亮 span 的文字可能只是另一个人名字的一部分。
 SEARCH_RESULT_SELECTOR = ".SearchPanelitembox"
 SEARCH_RESULT_TITLE_SELECTOR = ".SearchPanelitemtitle"
@@ -157,6 +164,10 @@ class TargetNotFoundError(RuntimeError):
 
 class TargetSearchUnavailableError(RuntimeError):
     """Raised when no usable search control was found to verify a missing target."""
+
+
+class LoginExpiredError(RuntimeError):
+    """聊天页停在扫码/验证码登录界面，说明保存的登录态已失效。"""
 
 
 class AmbiguousTargetError(RuntimeError):
@@ -474,6 +485,22 @@ async def _click_conversation_row(page, row):
     return True
 
 
+async def page_requires_login(page) -> bool:
+    """会话列表和搜索框都缺失时，判断页面是否停在抖音登录界面。
+
+    只在选人已经失败的路径上调用，避免聊天页 hydration 期间偶发的登录
+    浮层把正常任务误判成登录失效。
+    """
+
+    for selector in LOGIN_PROMPT_SELECTORS:
+        try:
+            if await page.locator(selector).count() > 0:
+                return True
+        except Exception:
+            continue
+    return False
+
+
 async def _select_web_chat_target(page, target, timeout, aliases, scroll, discovered):
     """Select one exact target, preferring real conversation rows over page text.
 
@@ -552,6 +579,11 @@ async def _select_web_chat_target(page, target, timeout, aliases, scroll, discov
             return row.title
 
     if not search_available:
+        # 登录页没有会话列表也没有搜索框，和「聊天页没有搜索控件」表现一致；
+        # 先按页面文案区分，才能报出可操作的「登录失效」而不是让人去查页面结构。
+        if not rows and await page_requires_login(page):
+            logger.warning("target_selection path=login status=expired")
+            raise LoginExpiredError("login_required")
         logger.warning("target_selection path=search status=unavailable")
         raise TargetSearchUnavailableError("search_control_unavailable")
 

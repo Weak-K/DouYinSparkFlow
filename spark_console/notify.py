@@ -10,7 +10,8 @@
   该用户尚未填写邮箱时跳过发送，避免把提醒发给其他账号。
 - `alert_task_failure()`：任务失败时通知任务所属用户本人，带**冷却窗口**（默认 60 分钟）
   且在**守护线程**里发送，不阻塞调用方事务。两类失败不走这条路：`cookie_invalid`
-  （已按用户发给本人）和 `retry_scheduled_*`（只是「已安排自动重试」的中间态，不是最终失败）。
+  与 `cookie_expired`（已按用户发给本人）和 `retry_scheduled_*`（只是「已安排自动重试」
+  的中间态，不是最终失败）。
 
 环境变量（写在 .env.console）
     SPARK_SMTP_HOST / _PORT / _SECURITY / _USER / _PASSWORD / _FROM
@@ -47,7 +48,7 @@ SUPPORTED_SECURITY = {"ssl", "starttls", "plain"}
 CONSOLE_URL = "https://lgnsl.com/spark/"
 
 # 已由「按用户」的失效提醒覆盖，全局告警不再重复发
-USER_SCOPED_CODES = {"cookie_invalid"}
+USER_SCOPED_CODES = {"cookie_invalid", "cookie_expired"}
 
 # `retry_scheduled_<n>m` 是 Worker 自己安排的自动重试，属于中间态而非最终失败：
 # 它一定还会再试一次，此时发告警只会把正常重试变成误报噪音。
@@ -297,7 +298,7 @@ def alert_task_failure(
 
     两类失败不在这里发：
 
-    - `cookie_invalid`：由 Worker 按用户发给该号归属人，再走一遍全局收件人只会重复打扰。
+    - `cookie_invalid` / `cookie_expired`：由 Worker 按用户发给该号归属人，再走一遍全局收件人只会重复打扰。
     - `retry_scheduled_*`：Worker 已自行安排了 1 分钟 / 5 分钟的重试，这是中间态；
       此时告警会把「正常的自动重试」变成误报。真正重试完仍失败时，最后那次
       会带真实错误码走到这里，该发的告警一封都不会少。

@@ -265,7 +265,7 @@ class Worker:
                             last_verified_at=datetime.now(timezone.utc),
                         )
                     )
-                elif result.error_code == "cookie_invalid":
+                elif result.error_code in {"cookie_invalid", "cookie_expired"}:
                     alert = self._mark_cookie_invalid(db, account_id)
                 retry = None
                 if not result.success and result.retryable:
@@ -335,7 +335,7 @@ class Worker:
     def _mark_cookie_invalid(
         self, db, account_id: str
     ) -> tuple[str | None, str, str] | None:
-        """把抖音号标记为 Cookie 失效，并返回本次需要通知的收件人信息。
+        """把抖音号标记为登录失效（Cookie 无效或登录态过期），并返回本次需要通知的收件人信息。
 
         只有在该号由「非失效」变为「失效」时才返回，避免每天定时任务把同一封
         失效邮件反复发出去。所属用户没填邮箱时收件人为 None，

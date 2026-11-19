@@ -8,6 +8,7 @@ from core.web_chat import (
     CHAT_EDITOR_SELECTOR,
     WEB_CHAT_URL,
     AmbiguousTargetError,
+    LoginExpiredError,
     TargetNotFoundError,
     TargetSearchUnavailableError,
     UserInfoCollector,
@@ -231,6 +232,18 @@ class DouyinExecutor:
                 "target_not_found",
                 "会话列表和精确搜索均未找到目标，请检查昵称/抖音号及对方搜索、私信权限",
                 retryable=True,
+                discovered_names=tuple(discovered),
+                delivery_state=DeliveryState.NOT_SENT,
+            )
+        except LoginExpiredError:
+            # 登录态过期时重试只会继续失败，直接标记为需要重新扫码，
+            # 由 worker 按用户发送重登录提醒。
+            return ExecutionResult(
+                False,
+                ExecutionStage.SELECTING_TARGET,
+                "cookie_expired",
+                "抖音登录已失效，需要在控制台「抖音账号」页重新扫码绑定",
+                retryable=False,
                 discovered_names=tuple(discovered),
                 delivery_state=DeliveryState.NOT_SENT,
             )

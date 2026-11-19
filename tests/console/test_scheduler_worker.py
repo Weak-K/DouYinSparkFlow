@@ -108,11 +108,14 @@ class _RetryableExecutor:
 
 
 class _CookieInvalidExecutor:
+    def __init__(self, error_code="cookie_invalid"):
+        self.error_code = error_code
+
     async def execute(self, *_args, **_kwargs):
         return ExecutionResult(
             False,
             ExecutionStage.AUTHENTICATING,
-            "cookie_invalid",
+            self.error_code,
             "抖音登录已失效",
             retryable=False,
         )
@@ -204,32 +207,33 @@ class WorkerCredentialTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_worker_marks_account_invalid_after_authentication_rejection(self):
         now = datetime(2026, 8, 25, 1, 0, tzinfo=timezone.utc)
-        with tempfile.TemporaryDirectory() as directory:
-            data_dir = Path(directory)
-            (data_dir / "cookie.key").write_bytes(b"w" * 32)
-            (data_dir / "session.key").write_bytes(b"s" * 32)
-            settings = Settings(data_dir=data_dir, database_url=f"sqlite:///{data_dir / 'invalid.db'}", cookie_key_file=data_dir / "cookie.key", session_key_file=data_dir / "session.key")
-            engine = create_engine(settings.database_url)
-            create_schema(engine)
-            try:
-                with Session(engine) as session:
-                    user = User(username="invalid-owner", password_hash="hash")
-                    session.add(user)
-                    session.flush()
-                    account = AccountService(session, CookieCipher(b"w" * 32), AuditService(session)).create(user.id, "登录账号", '[{"name":"sid","value":"x"}]')
-                    account.validation_state = "valid"
-                    task = SparkTask(owner_user_id=user.id, douyin_account_id=account.id, target_name="好友", send_time="09:00", message_template="消息", enabled=True, next_run_at=now)
-                    session.add(task)
-                    session.commit()
-                    account_id = account.id
+        for error_code in ("cookie_invalid", "cookie_expired"):
+            with self.subTest(error_code=error_code), tempfile.TemporaryDirectory() as directory:
+                data_dir = Path(directory)
+                (data_dir / "cookie.key").write_bytes(b"w" * 32)
+                (data_dir / "session.key").write_bytes(b"s" * 32)
+                settings = Settings(data_dir=data_dir, database_url=f"sqlite:///{data_dir / 'invalid.db'}", cookie_key_file=data_dir / "cookie.key", session_key_file=data_dir / "session.key")
+                engine = create_engine(settings.database_url)
+                create_schema(engine)
+                try:
+                    with Session(engine) as session:
+                        user = User(username="invalid-owner", password_hash="hash")
+                        session.add(user)
+                        session.flush()
+                        account = AccountService(session, CookieCipher(b"w" * 32), AuditService(session)).create(user.id, "登录账号", '[{"name":"sid","value":"x"}]')
+                        account.validation_state = "valid"
+                        task = SparkTask(owner_user_id=user.id, douyin_account_id=account.id, target_name="好友", send_time="09:00", message_template="消息", enabled=True, next_run_at=now)
+                        session.add(task)
+                        session.commit()
+                        account_id = account.id
 
-                result = await Worker(settings, engine, executor=_CookieInvalidExecutor(), started_at=now).run_once(now)
+                    result = await Worker(settings, engine, executor=_CookieInvalidExecutor(error_code), started_at=now).run_once(now)
 
-                self.assertEqual("cookie_invalid", result.error_code)
-                with Session(engine) as session:
-                    self.assertEqual("invalid", session.get(DouyinAccount, account_id).validation_state)
-            finally:
-                engine.dispose()
+                    self.assertEqual(error_code, result.error_code)
+                    with Session(engine) as session:
+                        self.assertEqual("invalid", session.get(DouyinAccount, account_id).validation_state)
+                finally:
+                    engine.dispose()
 
     async def _build_owner_with_expiring_cookie(self, engine, now, *, email):
         with Session(engine) as session:
@@ -278,7 +282,7 @@ class WorkerCredentialTests(unittest.IsolatedAsyncioTestCase):
                     worker = Worker(
                         settings,
                         engine,
-                        executor=_CookieInvalidExecutor(),
+                        executor=_CookieInvalidExecutor("cookie_expired"),
                         started_at=now,
                         mail_settings=mail_settings,
                     )

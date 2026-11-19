@@ -624,6 +624,18 @@ class ExecutorCredentialTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("搜索控件不可用", result.error_summary)
         self.assertTrue(result.retryable)
 
+    async def test_executor_maps_expired_login_to_cookie_expired_without_retry(self):
+        from core.web_chat import LoginExpiredError
+
+        raw = b'[{"name":"sid","value":"login-expired-marker","domain":".douyin.com","path":"/"}]'
+        _, result = await self._execute_until_target_selection(
+            raw, 1, selection_error=LoginExpiredError("login_required")
+        )
+
+        self.assertEqual("cookie_expired", result.error_code)
+        self.assertIn("重新扫码", result.error_summary)
+        self.assertFalse(result.retryable)
+
     async def test_executor_creates_version_two_context_without_adding_cookies(self):
         raw = b'{"version":2,"storage_state":{"cookies":[{"name":"sid","value":"storage-executor-marker","domain":".douyin.com","path":"/","expires":-1,"httpOnly":true,"secure":true,"sameSite":"Lax"}],"origins":[]}}'
 

@@ -44,6 +44,15 @@ class WebChatBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.page = await self.browser.new_page()
         await self.page.set_content(HTML)
 
+    async def test_login_page_is_reported_as_expired_login(self):
+        await self.page.set_content(
+            '<div>扫码登录</div><div>验证码登录</div><div>密码登录</div>'
+        )
+
+        with patch.object(chat, "SEARCH_CONTROL_APPEAR_TIMEOUT_MS", 50):
+            with self.assertRaises(chat.LoginExpiredError):
+                await chat.select_web_chat_target(self.page, "Target", timeout=500)
+
     async def test_reorders_between_read_and_click_without_selecting_someone_else(self):
         original = chat._conversation_rows
 

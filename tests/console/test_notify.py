@@ -247,14 +247,19 @@ class TaskFailureAlertTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
-    def test_cookie_invalid_is_left_to_the_per_user_notification(self):
-        with patch("spark_console.notify._send_async") as dispatcher:
-            sent = self.alert(
-                stage="authenticating", error_code="cookie_invalid", settings=self.settings
-            )
+    def test_cookie_failures_are_left_to_the_per_user_notification(self):
+        for error_code in ("cookie_invalid", "cookie_expired"):
+            with self.subTest(error_code=error_code), patch(
+                "spark_console.notify._send_async"
+            ) as dispatcher:
+                sent = self.alert(
+                    stage="selecting_target",
+                    error_code=error_code,
+                    settings=self.settings,
+                )
 
-        self.assertFalse(sent)
-        dispatcher.assert_not_called()
+                self.assertFalse(sent)
+                dispatcher.assert_not_called()
 
     def test_scheduled_retries_are_not_alerted(self):
         """「已安排自动重试」只是中间态，不该发全局告警，也不该占用冷却窗口。"""
