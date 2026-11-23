@@ -8,7 +8,7 @@ from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from spark_console.credentials import CredentialError, CredentialPayload
-from spark_console.crypto import CookieCipher
+from spark_console.crypto import CookieCipher, EncryptedPayload
 from spark_console.models import (
     DouyinAccount,
     DouyinAccountIdentity,
@@ -103,6 +103,22 @@ class AccountService:
         except (CredentialError, TypeError, ValueError, UnicodeEncodeError):
             raise ValidationError("浏览器凭据格式无效") from None
         sealed = self.cipher.encrypt(raw)
+        # 同一个抖音号重新扫码时复用已有账号：抖音会踢掉该号此前的登录态，
+        # 如果每次都新建账号，用户刚绑好的旧账号和挂在它上面的任务会立刻失效，
+        # 还会在列表里留下多个同名账号。按抖音号匹配到旧账号后只换凭据和快照。
+        existing = self._owned_by_unique_id(owner_id, normalized_unique_id)
+        if existing is not None:
+            self._replace_storage_state(existing, sealed)
+            self.record_discovery(
+                existing.id,
+                conversation_names,
+                contact_identities,
+                conversation_order_is_complete=True,
+            )
+            self.audit.write(
+                owner_id, "account.relogged", "douyin_account", existing.id
+            )
+            return existing
         account = DouyinAccount(
             owner_user_id=owner_id,
             display_name=name,
@@ -154,6 +170,39 @@ class AccountService:
             )
         self.audit.write(owner_id, "account.created", "douyin_account", account.id)
         return account
+
+    def _owned_by_unique_id(
+        self, owner_id: str, unique_id: str | None
+    ) -> DouyinAccount | None:
+        """按抖音号找该用户名下最早的账号，重新扫码时复用它而不是再建一条。"""
+
+        if unique_id is None:
+            return None
+        return self.session.scalar(
+            select(DouyinAccount)
+            .join(
+                DouyinAccountIdentity,
+                DouyinAccountIdentity.account_id == DouyinAccount.id,
+            )
+            .where(
+                DouyinAccount.owner_user_id == owner_id,
+                DouyinAccountIdentity.douyin_unique_id == unique_id,
+            )
+            .order_by(DouyinAccount.created_at)
+            .limit(1)
+        )
+
+    def _replace_storage_state(
+        self, account: DouyinAccount, sealed: EncryptedPayload
+    ) -> None:
+        """换上新扫码拿到的凭据，并把登录失效标记恢复为有效。"""
+
+        account.encrypted_cookies = sealed.ciphertext
+        account.cookie_nonce = sealed.nonce
+        account.cookie_version = 2
+        account.validation_state = "valid"
+        account.last_verified_at = utc_now()
+        self.session.flush()
 
     def rename_owned(
         self, owner_id: str, account_id: str, display_name: str

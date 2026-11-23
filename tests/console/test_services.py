@@ -132,6 +132,75 @@ class ServiceTests(unittest.TestCase):
         self.assertFalse(cookie_marker.decode() in audits)
         self.assertFalse(storage_marker.decode() in audits)
 
+    def test_rescan_same_unique_id_reuses_account_and_keeps_tasks(self):
+        def state(marker: str) -> dict:
+            return {
+                "cookies": [
+                    {
+                        "name": "sid",
+                        "value": marker,
+                        "domain": ".douyin.com",
+                        "path": "/",
+                        "expires": -1,
+                        "httpOnly": True,
+                        "secure": True,
+                        "sameSite": "Lax",
+                    }
+                ],
+                "origins": [],
+            }
+
+        first = self.accounts.create_from_storage_state(
+            self.owner.id,
+            "兔子",
+            state("first-login"),
+            "bunny-1",
+            conversation_names=("旧好友", "新好友"),
+        )
+        self.session.flush()
+        task = self.tasks.create(
+            self.owner.id, first.id, "旧好友", "09:00", "今日火花"
+        )
+        self.session.flush()
+        before = len(self.session.scalars(select(DouyinAccount)).all())
+
+        # 同一抖音号重新扫码：换凭据但不新建账号，原任务保持绑定。
+        again = self.accounts.create_from_storage_state(
+            self.owner.id,
+            "兔子",
+            state("second-login"),
+            "bunny-1",
+            conversation_names=("新好友", "更晚好友"),
+        )
+        self.session.flush()
+
+        self.assertEqual(first.id, again.id)
+        self.assertEqual(before, len(self.session.scalars(select(DouyinAccount)).all()))
+        self.assertEqual("valid", again.validation_state)
+        plaintext = self.accounts.cipher.decrypt(
+            again.encrypted_cookies, again.cookie_nonce
+        )
+        self.assertIn(b"second-login", plaintext)
+        self.assertNotIn(b"first-login", plaintext)
+        self.assertEqual(first.id, task.douyin_account_id)
+
+        positions = {
+            row.display_name: row.list_position
+            for row in self.session.scalars(
+                select(DouyinConversation).where(
+                    DouyinConversation.account_id == first.id
+                )
+            ).all()
+        }
+        self.assertEqual(0, positions["新好友"])
+        self.assertEqual(1, positions["更晚好友"])
+        self.assertIn("旧好友", positions)
+        actions = [
+            event.action
+            for event in self.session.scalars(select(AuditEvent)).all()
+        ]
+        self.assertIn("account.relogged", actions)
+
     def test_stable_contact_identity_is_saved_and_bound_to_new_task(self):
         state = {
             "cookies": [
