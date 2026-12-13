@@ -418,16 +418,20 @@ async def _wait_for_visible_search_field(page, timeout_ms):
         await asyncio.sleep(min(0.1, remaining))
 
 
-async def _wait_for_conversation_rows(page, timeout_ms) -> bool:
-    """Poll the virtual list without leaving a cancelled Playwright wait behind."""
+async def _wait_for_conversation_rows(
+    page, timeout_ms, *, wait_for_container=False
+) -> bool:
+    """轮询会话行；首屏 hydration 时可同时等待列表容器挂载。"""
 
-    if await page.locator(CONVERSATION_LIST_SELECTOR).count() == 0:
-        return False
     loop = asyncio.get_running_loop()
     deadline = loop.time() + max(0, timeout_ms / 1000)
     while True:
         if await page.locator(CONVERSATION_ITEM_SELECTOR).count() > 0:
             return True
+        if await page.locator(CONVERSATION_LIST_SELECTOR).count() == 0:
+            # 搜索结束后的复用等待保持无容器即返回；首屏只在登录页提前退出。
+            if not wait_for_container or await page_requires_login(page):
+                return False
         remaining = deadline - loop.time()
         if remaining <= 0:
             return False
@@ -447,7 +451,13 @@ async def opened_conversation_title(page) -> str:
             locator = page.locator(selector + ":visible")
             count = await locator.count()
             if count == 1:
-                return (await locator.inner_text(timeout=500)).strip()
+                raw = await locator.inner_text(timeout=500)
+                if selector == PROFILE_CHAT_HEADER_SELECTOR:
+                    # 个人主页浮层第二行可能是火花状态，只取昵称所在的首行。
+                    return next(
+                        (line.strip() for line in raw.splitlines() if line.strip()), ""
+                    )
+                return raw.strip()
             if count > 1:
                 # 多个可见标题无法唯一确定收件人，必须安全失败。
                 return ""
@@ -592,7 +602,9 @@ async def _select_web_chat_target(page, target, timeout, aliases, scroll, discov
     # 调用方预算足够时才等待；已读到会话则立即选人，避免额外触碰搜索面板。
     if not rows and timeout >= CONVERSATION_HYDRATION_MIN_TIMEOUT_MS:
         await _wait_for_conversation_rows(
-            page, min(timeout, CONVERSATION_HYDRATION_TIMEOUT_MS)
+            page,
+            min(timeout, CONVERSATION_HYDRATION_TIMEOUT_MS),
+            wait_for_container=True,
         )
         rows = await _conversation_rows(page, scroll=False)
     remember(rows)

@@ -28,6 +28,7 @@ from core.web_chat import (
     select_web_chat_target,
     wait_for_opened_conversation,
     _scroll_conversation_list,
+    _wait_for_conversation_rows,
 )
 
 
@@ -221,6 +222,57 @@ class FakeSearchPage:
 
 
 class WebChatSelectionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_hydration_waits_for_late_container_and_conversation_rows(self):
+        class Locator:
+            def __init__(self, *counts):
+                self.count = AsyncMock(side_effect=counts or (0,))
+
+        class Page:
+            def __init__(self):
+                self.rows = Locator(0, 0, 0, 1)
+                self.container = Locator(0, 0, 1)
+
+            def locator(self, selector):
+                if selector == CONVERSATION_ITEM_SELECTOR:
+                    return self.rows
+                if selector == CONVERSATION_LIST_SELECTOR:
+                    return self.container
+                return Locator()
+
+        page = Page()
+        with patch("core.web_chat.asyncio.sleep", new_callable=AsyncMock) as sleep:
+            waited = await _wait_for_conversation_rows(
+                page, 1000, wait_for_container=True
+            )
+
+        self.assertTrue(waited)
+        self.assertEqual(4, page.rows.count.await_count)
+        self.assertEqual(3, sleep.await_count)
+
+    async def test_hydration_returns_immediately_on_login_page_without_container(self):
+        class Locator:
+            def __init__(self, count=0):
+                self.count = AsyncMock(return_value=count)
+
+        class Page:
+            def __init__(self):
+                self.login_prompt = Locator(1)
+
+            def locator(self, selector):
+                if selector == "text=扫码登录":
+                    return self.login_prompt
+                return Locator()
+
+        page = Page()
+        with patch("core.web_chat.asyncio.sleep", new_callable=AsyncMock) as sleep:
+            waited = await _wait_for_conversation_rows(
+                page, 45000, wait_for_container=True
+            )
+
+        self.assertFalse(waited)
+        page.login_prompt.count.assert_awaited_once()
+        sleep.assert_not_awaited()
+
     async def test_conversation_hydration_respects_threshold_and_45_second_cap(self):
         cases = (
             (1000, None),
@@ -259,7 +311,10 @@ class WebChatSelectionTests(unittest.IsolatedAsyncioTestCase):
 
                 expected = [call(page, timeout)]
                 if hydration_timeout is not None:
-                    expected.insert(0, call(page, hydration_timeout))
+                    expected.insert(
+                        0,
+                        call(page, hydration_timeout, wait_for_container=True),
+                    )
                 self.assertEqual(expected, wait_rows.await_args_list)
 
     async def test_user_info_collector_maps_stable_id_to_current_aliases(self):
@@ -326,7 +381,7 @@ class WebChatSelectionTests(unittest.IsolatedAsyncioTestCase):
     async def test_prefers_complete_search_title(self):
         item = FakeSearchItem("Target")
         page = FakeSearchPage([FakeSearchItem("Target-Other"), item])
-        selected = await select_web_chat_target(page, "Target")
+        selected = await select_web_chat_target(page, "Target", timeout=1000)
         self.assertEqual("Target", selected)
         self.assertTrue(item.clicked)
         self.assertFalse(page.search_items[0].clicked)
@@ -335,7 +390,9 @@ class WebChatSelectionTests(unittest.IsolatedAsyncioTestCase):
     async def test_search_result_clicks_send_message_button(self):
         item = FakeSearchItem("Target", send_button=True)
         page = FakeSearchPage([item])
-        self.assertEqual("Target", await select_web_chat_target(page, "Target"))
+        self.assertEqual(
+            "Target", await select_web_chat_target(page, "Target", timeout=1000)
+        )
         self.assertTrue(item.send_button.clicked)
         self.assertFalse(item.clicked)
 
@@ -360,14 +417,17 @@ class WebChatSelectionTests(unittest.IsolatedAsyncioTestCase):
     async def test_search_rejects_duplicate_complete_titles(self):
         page = FakeSearchPage([FakeSearchItem("Target"), FakeSearchItem("Target")])
         with self.assertRaises(AmbiguousTargetError):
-            await select_web_chat_target(page, "Target")
+            await select_web_chat_target(page, "Target", timeout=1000)
         self.assertFalse(any(item.clicked for item in page.search_items))
 
     async def test_identifier_search_can_match_a_known_full_nickname(self):
         item = FakeSearchItem("Current name")
         page = FakeSearchPage([item])
         selected = await select_web_chat_target(
-            page, "Old name", aliases=("stable-handle", "Current name")
+            page,
+            "Old name",
+            aliases=("stable-handle", "Current name"),
+            timeout=1000,
         )
         self.assertEqual("Current name", selected)
         self.assertEqual(["stable-handle"], page.search.fills)
@@ -389,7 +449,9 @@ class WebChatSelectionTests(unittest.IsolatedAsyncioTestCase):
         hidden = FakeSearchItem("Target", visible=False)
         visible = FakeSearchItem("Target")
         page = FakeSearchPage([hidden, visible])
-        self.assertEqual("Target", await select_web_chat_target(page, "Target"))
+        self.assertEqual(
+            "Target", await select_web_chat_target(page, "Target", timeout=1000)
+        )
         self.assertFalse(hidden.clicked)
         self.assertTrue(visible.clicked)
 
@@ -475,7 +537,7 @@ class WebChatSelectionTests(unittest.IsolatedAsyncioTestCase):
 
         with patch("core.web_chat._search_in_panel", return_value=[]):
             with self.assertRaises(TargetNotFoundError):
-                await select_web_chat_target(page, "Target")
+                await select_web_chat_target(page, "Target", timeout=1000)
 
         self.assertEqual([""], page.search.fills)
 
@@ -535,6 +597,27 @@ class FakeScrollingPage:
 
 
 class WebChatNameNormalizationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_profile_chat_title_ignores_spark_status_on_second_line(self):
+        class Header:
+            def __init__(self, text):
+                self.text = text
+
+            async def count(self):
+                return int(bool(self.text))
+
+            async def inner_text(self, *, timeout):
+                return self.text
+
+        class Page:
+            def locator(self, selector):
+                if selector == CONVERSATION_HEADER_SELECTOR + ":visible":
+                    return Header("")
+                if selector == PROFILE_CHAT_HEADER_SELECTOR + ":visible":
+                    return Header("小花花\n2 天后消失")
+                raise AssertionError(selector)
+
+        self.assertEqual("小花花", await opened_conversation_title(Page()))
+
     async def test_reads_unique_profile_chat_header_when_fullscreen_header_is_absent(self):
         class Header:
             def __init__(self, titles):
@@ -639,7 +722,7 @@ class WebChatNameNormalizationTests(unittest.IsolatedAsyncioTestCase):
 
         with patch("core.web_chat._search_in_panel", return_value=[]):
             with self.assertRaises(TargetNotFoundError):
-                await select_web_chat_target(page, "Alp")
+                await select_web_chat_target(page, "Alp", timeout=1000)
 
     async def test_normalization_only_folds_invisible_differences(self):
         self.assertEqual("Alp", normalize_target_name("  Alp\u200b "))
