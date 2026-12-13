@@ -21,6 +21,11 @@ class DeploymentContractTests(unittest.TestCase):
         self.assertIn("mem_limit: 1536m", worker)
         self.assertIn("shm_size: 512m", worker)
 
+    def test_common_uses_init_to_reap_orphaned_processes(self):
+        common = self.compose.split("x-common: &common", 1)[1].split("\nservices:", 1)[0]
+        # 所有服务共用 tini，确保 Chromium 的孤儿进程能够被 PID 1 回收。
+        self.assertIn("  init: true", common)
+
     def test_auth_service_is_unpublished_singleton_and_resource_limited(self):
         auth = self.compose.split("  spark-auth:", 1)[1].split("  spark-worker:", 1)[0]
         self.assertIn("<<: *common", auth)

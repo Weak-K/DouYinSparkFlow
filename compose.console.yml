@@ -7,6 +7,8 @@ x-common: &common
     args:
       PIP_INDEX_URL: ${SPARK_BUILD_PIP_INDEX_URL:-https://pypi.org/simple}
   restart: unless-stopped
+  # 使用 tini 回收 Chromium 退出后重挂到 PID 1 的孤儿进程，避免积累僵尸进程。
+  init: true
   env_file: .env.console
   volumes:
     - spark-data:/data
