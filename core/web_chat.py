@@ -27,6 +27,13 @@ CHAT_EDITOR_SELECTORS = (
 CHAT_EDITOR_SELECTOR = ", ".join(CHAT_EDITOR_SELECTORS)
 # 聊天区顶部「当前打开的会话」标题（发送前校验的依据）
 CONVERSATION_HEADER_SELECTOR = ".RightPanelHeadertitle"
+PROFILE_CHAT_HEADER_SELECTOR = ".StackLayoutStackChatHeaderuser"
+CONVERSATION_HEADER_SELECTORS = (
+    CONVERSATION_HEADER_SELECTOR,
+    PROFILE_CHAT_HEADER_SELECTOR,
+)
+PROFILE_URL_PREFIX = "https://www.douyin.com/user/"
+PROFILE_MESSAGE_BUTTON_SELECTOR = "button:has-text('私信'):visible"
 SEARCH_INPUT_SELECTORS = (
     'input[placeholder="搜索"]',
     'input[placeholder*="搜索"]',
@@ -209,7 +216,11 @@ async def _scroll_conversation_list(page, last_row) -> bool:
         container = page.locator(CONVERSATION_LIST_SELECTOR)
         if await container.count() > 0:
             await container.first.evaluate(
-                "(element) => { element.scrollTop = element.scrollHeight; }"
+                """(element) => {
+                    const step = Math.max(Math.floor((element.clientHeight || 0) * 0.75), 250);
+                    const nextTop = Math.min(element.scrollTop + step, element.scrollHeight);
+                    element.scrollTop = nextTop;
+                }"""
             )
         elif last_row is not None:
             await last_row.scroll_into_view_if_needed()
@@ -432,12 +443,17 @@ async def opened_conversation_title(page) -> str:
     """
 
     try:
-        locator = page.locator(CONVERSATION_HEADER_SELECTOR + ":visible")
-        if await locator.count() != 1:
-            return ""
-        return (await locator.inner_text(timeout=500)).strip()
+        for selector in CONVERSATION_HEADER_SELECTORS:
+            locator = page.locator(selector + ":visible")
+            count = await locator.count()
+            if count == 1:
+                return (await locator.inner_text(timeout=500)).strip()
+            if count > 1:
+                # 多个可见标题无法唯一确定收件人，必须安全失败。
+                return ""
     except Exception:  # noqa: BLE001 —— 校验读取失败一律按「读不到」处理
         return ""
+    return ""
 
 
 def matches_opened_conversation(opened_title: str, candidates) -> bool:
@@ -467,6 +483,41 @@ async def wait_for_opened_conversation(
         if remaining <= 0:
             return opened
         await asyncio.sleep(min(0.1, remaining))
+
+
+async def open_profile_direct_chat(page, sec_uid: str, *, timeout: int = 60000) -> None:
+    """从个人主页打开目标私信浮层，供全屏聊天页找不到目标时兜底。"""
+
+    cleaned = str(sec_uid or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", cleaned):
+        raise ValueError("invalid sec_uid")
+
+    async with asyncio.timeout(timeout / 1000):
+        await page.goto(
+            f"{PROFILE_URL_PREFIX}{cleaned}",
+            wait_until="domcontentloaded",
+            timeout=min(timeout, 60000),
+        )
+
+        # 个人主页的私信按钮可能先于内置 IM SDK 渲染，过早点击会被页面忽略。
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + min(timeout, 45000) / 1000
+        while True:
+            if await page.locator(CONVERSATION_ITEM_SELECTOR).count() > 0:
+                break
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise TimeoutError("profile im not ready")
+            await asyncio.sleep(min(0.2, remaining))
+
+        button_timeout = min(timeout, 15000)
+        button = page.locator(PROFILE_MESSAGE_BUTTON_SELECTOR).first
+        await button.wait_for(state="visible", timeout=button_timeout)
+        await button.click(timeout=button_timeout)
+        await page.wait_for_selector(
+            CHAT_EDITOR_SELECTOR, timeout=min(timeout, 20000)
+        )
+        logger.info("target_selection path=profile_direct status=clicked")
 
 
 async def select_web_chat_target(

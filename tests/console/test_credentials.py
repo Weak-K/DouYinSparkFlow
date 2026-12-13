@@ -566,6 +566,92 @@ class _FakePlaywrightManager:
 
 
 class ExecutorCredentialTests(unittest.IsolatedAsyncioTestCase):
+    async def _execute_profile_fallback(
+        self, *, target_sec_uid="stable-user-id", fallback_error=None
+    ):
+        from core.web_chat import TargetNotFoundError
+
+        page = _FakeSendingPage()
+        page.on = lambda *_args: None
+        browser = _FakeBrowser()
+        browser.context.new_page = AsyncMock(return_value=page)
+        collector = type("Collector", (), {})()
+        collector.capture = lambda *_args: None
+        collector.wait_for = AsyncMock(return_value=None)
+        async_api = ModuleType("playwright.async_api")
+        async_api.async_playwright = lambda: _FakePlaywrightManager(browser)
+        playwright = ModuleType("playwright")
+        playwright.async_api = async_api
+        core_tasks = ModuleType("core.tasks")
+        core_tasks.read_message_baseline = _baseline_unavailable
+        core_tasks.confirm_message_sent = AsyncMock()
+        select_target = AsyncMock(side_effect=TargetNotFoundError("missing"))
+        fallback = AsyncMock(side_effect=fallback_error)
+        wait_opened = AsyncMock(return_value="目标")
+        raw = b'[{"name":"sid","value":"profile-fallback-marker","domain":".douyin.com","path":"/"}]'
+
+        with (
+            patch.dict(
+                "sys.modules",
+                {
+                    "playwright": playwright,
+                    "playwright.async_api": async_api,
+                    "core.tasks": core_tasks,
+                },
+            ),
+            patch("spark_console.executor.UserInfoCollector", return_value=collector),
+            patch("spark_console.executor.select_web_chat_target", select_target),
+            patch("spark_console.executor.open_profile_direct_chat", fallback),
+            patch("spark_console.executor.wait_for_opened_conversation", wait_opened),
+        ):
+            result = await DouyinExecutor().execute(
+                raw, "目标", "消息", target_sec_uid=target_sec_uid
+            )
+        return result, page, fallback, wait_opened, core_tasks.confirm_message_sent
+
+    async def test_executor_profile_fallback_sends_after_title_check_and_confirmation(self):
+        result, page, fallback, wait_opened, confirm = (
+            await self._execute_profile_fallback()
+        )
+
+        fallback.assert_awaited_once_with(page, "stable-user-id", timeout=60000)
+        wait_opened.assert_awaited_once_with(page, ("目标",))
+        confirm.assert_awaited_once()
+        self.assertEqual(["Enter"], page.editor.pressed)
+        self.assertTrue(result.success)
+        self.assertEqual("complete", result.stage)
+        self.assertEqual(DeliveryState.CONFIRMED, result.delivery_state)
+
+    async def test_executor_profile_fallback_failure_preserves_target_not_found(self):
+        result, page, fallback, wait_opened, confirm = (
+            await self._execute_profile_fallback(
+                fallback_error=TimeoutError("profile im not ready")
+            )
+        )
+
+        fallback.assert_awaited_once()
+        wait_opened.assert_not_awaited()
+        confirm.assert_not_awaited()
+        self.assertEqual([], page.editor.pressed)
+        self.assertFalse(result.success)
+        self.assertEqual("target_not_found", result.error_code)
+        self.assertTrue(result.retryable)
+        self.assertEqual(DeliveryState.NOT_SENT, result.delivery_state)
+
+    async def test_executor_without_sec_uid_skips_profile_fallback(self):
+        result, page, fallback, wait_opened, confirm = (
+            await self._execute_profile_fallback(target_sec_uid=None)
+        )
+
+        fallback.assert_not_awaited()
+        wait_opened.assert_not_awaited()
+        confirm.assert_not_awaited()
+        self.assertEqual([], page.editor.pressed)
+        self.assertFalse(result.success)
+        self.assertEqual("target_not_found", result.error_code)
+        self.assertTrue(result.retryable)
+        self.assertEqual(DeliveryState.NOT_SENT, result.delivery_state)
+
     async def _execute_until_target_selection(
         self, raw, version, browser=None, selection_error=None
     ):

@@ -14,6 +14,7 @@ from core.web_chat import (
     UserInfoCollector,
     matches_opened_conversation,
     normalize_target_name,
+    open_profile_direct_chat,
     select_web_chat_target,
     wait_for_opened_conversation,
 )
@@ -119,14 +120,29 @@ class DouyinExecutor:
                             (*(identity.aliases if identity else ()), *target_aliases)
                         )
                     )
-                    await select_web_chat_target(
-                        page,
-                        target,
-                        timeout=75000,
-                        aliases=aliases,
-                        scroll=refresh_targets,
-                        discovered=discovered,
-                    )
+                    try:
+                        await select_web_chat_target(
+                            page,
+                            target,
+                            timeout=75000,
+                            aliases=aliases,
+                            scroll=refresh_targets,
+                            discovered=discovered,
+                        )
+                    except TargetNotFoundError as selection_error:
+                        if not target_sec_uid:
+                            raise
+                        try:
+                            await open_profile_direct_chat(
+                                page, target_sec_uid, timeout=60000
+                            )
+                        except Exception as fallback_error:
+                            logger.warning(
+                                "profile_direct_fallback status=failed error=%s",
+                                type(fallback_error).__name__,
+                            )
+                            # 保留原有目标缺失错误码与重试策略，不暴露兜底内部异常。
+                            raise selection_error
                     await page.wait_for_selector(CHAT_EDITOR_SELECTOR, timeout=30000)
                     # 发送前必须确认打开的就是目标本人。选人链路（搜索面板的结果、
                     # 虚拟滚动里被复用的会话行）都可能把别的会话选中，而消息一旦

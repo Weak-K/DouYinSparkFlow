@@ -4,9 +4,14 @@ from unittest.mock import AsyncMock, call, patch
 from core.web_chat import (
     CHAT_EDITOR_SELECTORS,
     CHAT_EDITOR_SELECTOR,
+    CONVERSATION_HEADER_SELECTOR,
     CONVERSATION_HYDRATION_MIN_TIMEOUT_MS,
     CONVERSATION_HYDRATION_TIMEOUT_MS,
+    CONVERSATION_ITEM_SELECTOR,
     CONVERSATION_LIST_SELECTOR,
+    PROFILE_CHAT_HEADER_SELECTOR,
+    PROFILE_MESSAGE_BUTTON_SELECTOR,
+    PROFILE_URL_PREFIX,
     SEARCH_RESULT_SELECTOR,
     SEARCH_RESULT_TITLE_SELECTOR,
     AmbiguousTargetError,
@@ -18,8 +23,11 @@ from core.web_chat import (
     list_visible_web_chat_targets,
     matches_opened_conversation,
     normalize_target_name,
+    open_profile_direct_chat,
+    opened_conversation_title,
     select_web_chat_target,
     wait_for_opened_conversation,
+    _scroll_conversation_list,
 )
 
 
@@ -527,6 +535,61 @@ class FakeScrollingPage:
 
 
 class WebChatNameNormalizationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_reads_unique_profile_chat_header_when_fullscreen_header_is_absent(self):
+        class Header:
+            def __init__(self, titles):
+                self.titles = titles
+
+            async def count(self):
+                return len(self.titles)
+
+            async def inner_text(self, *, timeout):
+                self.timeout = timeout
+                return self.titles[0]
+
+        class Page:
+            def __init__(self):
+                self.profile_header = Header([" 目标 "])
+                self.requested = []
+
+            def locator(self, selector):
+                self.requested.append(selector)
+                if selector == CONVERSATION_HEADER_SELECTOR + ":visible":
+                    return Header([])
+                if selector == PROFILE_CHAT_HEADER_SELECTOR + ":visible":
+                    return self.profile_header
+                raise AssertionError(selector)
+
+        page = Page()
+
+        self.assertEqual("目标", await opened_conversation_title(page))
+        self.assertEqual(
+            [
+                CONVERSATION_HEADER_SELECTOR + ":visible",
+                PROFILE_CHAT_HEADER_SELECTOR + ":visible",
+            ],
+            page.requested,
+        )
+        self.assertEqual(500, page.profile_header.timeout)
+
+    async def test_rejects_multiple_visible_profile_chat_headers(self):
+        class Header:
+            async def count(self):
+                return 2
+
+            async def inner_text(self, **_kwargs):
+                raise AssertionError("标题不唯一时不能读取并猜测")
+
+        class Page:
+            def locator(self, selector):
+                if selector == CONVERSATION_HEADER_SELECTOR + ":visible":
+                    return type("EmptyHeader", (), {"count": AsyncMock(return_value=0)})()
+                if selector == PROFILE_CHAT_HEADER_SELECTOR + ":visible":
+                    return Header()
+                raise AssertionError(selector)
+
+        self.assertEqual("", await opened_conversation_title(Page()))
+
     async def test_waits_for_the_opened_title_to_switch(self):
         class Header:
             def __init__(self):
@@ -587,6 +650,40 @@ class WebChatNameNormalizationTests(unittest.IsolatedAsyncioTestCase):
 
 
 class WebChatSnapshotTests(unittest.IsolatedAsyncioTestCase):
+    async def test_scrolls_virtual_list_by_viewport_steps(self):
+        class Container:
+            def __init__(self):
+                self.first = self
+                self.evaluate = AsyncMock()
+
+            async def count(self):
+                return 1
+
+        class Page:
+            def __init__(self):
+                self.container = Container()
+                self.wait_for_timeout = AsyncMock()
+
+            def locator(self, selector):
+                self.asserted_selector = selector
+                return self.container
+
+        page = Page()
+        last_row = AsyncMock()
+
+        self.assertTrue(await _scroll_conversation_list(page, last_row))
+
+        self.assertEqual(CONVERSATION_LIST_SELECTOR, page.asserted_selector)
+        script = page.container.evaluate.await_args.args[0]
+        self.assertIn(
+            "Math.max(Math.floor((element.clientHeight || 0) * 0.75), 250)",
+            script,
+        )
+        self.assertIn("element.scrollTop = nextTop", script)
+        self.assertNotIn("element.scrollTop = element.scrollHeight", script)
+        last_row.scroll_into_view_if_needed.assert_not_awaited()
+        page.wait_for_timeout.assert_awaited_once_with(600)
+
     async def test_scrolling_reveals_the_whole_conversation_list(self):
         page = FakeScrollingPage([["第一位好友", "Alp"], ["更早的好友"], ["最早的好友"]])
 
@@ -612,6 +709,60 @@ class WebChatSnapshotTests(unittest.IsolatedAsyncioTestCase):
         await select_web_chat_target(page, "乙", discovered=discovered)
 
         self.assertEqual(["甲", "乙"], discovered)
+
+
+class ProfileDirectChatTests(unittest.IsolatedAsyncioTestCase):
+    async def test_rejects_invalid_sec_uid_before_navigation(self):
+        for sec_uid in ("", "   ", "../target", "target/path", "target?query", "target#hash"):
+            with self.subTest(sec_uid=sec_uid):
+                page = AsyncMock()
+                with self.assertRaisesRegex(ValueError, "^invalid sec_uid$"):
+                    await open_profile_direct_chat(page, sec_uid)
+                page.goto.assert_not_awaited()
+
+    async def test_waits_for_profile_im_then_clicks_message_and_waits_for_editor(self):
+        class Conversations:
+            def __init__(self):
+                self.count = AsyncMock(side_effect=[0, 1])
+
+        class Button:
+            def __init__(self):
+                self.first = self
+                self.wait_for = AsyncMock()
+                self.click = AsyncMock()
+
+        class Page:
+            def __init__(self):
+                self.goto = AsyncMock()
+                self.wait_for_selector = AsyncMock()
+                self.conversations = Conversations()
+                self.button = Button()
+
+            def locator(self, selector):
+                if selector == CONVERSATION_ITEM_SELECTOR:
+                    return self.conversations
+                if selector == PROFILE_MESSAGE_BUTTON_SELECTOR:
+                    return self.button
+                raise AssertionError(selector)
+
+        page = Page()
+        with patch("core.web_chat.asyncio.sleep", new_callable=AsyncMock) as sleep:
+            await open_profile_direct_chat(page, "  stable-user_id.1-2  ")
+
+        page.goto.assert_awaited_once_with(
+            f"{PROFILE_URL_PREFIX}stable-user_id.1-2",
+            wait_until="domcontentloaded",
+            timeout=60000,
+        )
+        self.assertEqual(2, page.conversations.count.await_count)
+        sleep.assert_awaited_once_with(0.2)
+        page.button.wait_for.assert_awaited_once_with(
+            state="visible", timeout=15000
+        )
+        page.button.click.assert_awaited_once_with(timeout=15000)
+        page.wait_for_selector.assert_awaited_once_with(
+            CHAT_EDITOR_SELECTOR, timeout=20000
+        )
 
 
 if __name__ == "__main__":
