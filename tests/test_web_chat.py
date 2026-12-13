@@ -21,6 +21,7 @@ from core.web_chat import (
     UserInfoCollector,
     collect_web_chat_conversation_names,
     list_visible_web_chat_targets,
+    locate_chat_editor,
     matches_opened_conversation,
     normalize_target_name,
     open_profile_direct_chat,
@@ -32,7 +33,7 @@ from core.web_chat import (
 )
 
 
-class WebChatEditorSelectorTests(unittest.TestCase):
+class WebChatEditorSelectorTests(unittest.IsolatedAsyncioTestCase):
     def test_editor_kit_is_preferred_and_legacy_container_remains_fallback(self):
         self.assertEqual(
             (
@@ -45,6 +46,67 @@ class WebChatEditorSelectorTests(unittest.TestCase):
             CHAT_EDITOR_SELECTORS,
         )
         self.assertEqual(", ".join(CHAT_EDITOR_SELECTORS), CHAT_EDITOR_SELECTOR)
+
+    async def test_locate_chat_editor_prefers_inner_editable_over_outer_container(self):
+        class Locator:
+            def __init__(self, present):
+                self.present = present
+                self.first = object()
+                self.count_calls = 0
+
+            async def count(self):
+                self.count_calls += 1
+                return int(self.present)
+
+        locators = {
+            selector: Locator(selector in (CHAT_EDITOR_SELECTORS[0], CHAT_EDITOR_SELECTORS[-1]))
+            for selector in CHAT_EDITOR_SELECTORS
+        }
+
+        class Page:
+            def locator(self, selector):
+                return locators[selector]
+
+        editor = await locate_chat_editor(Page())
+
+        self.assertIs(locators[CHAT_EDITOR_SELECTORS[0]].first, editor)
+        self.assertEqual(1, locators[CHAT_EDITOR_SELECTORS[0]].count_calls)
+        self.assertEqual(0, locators[CHAT_EDITOR_SELECTORS[-1]].count_calls)
+
+    async def test_locate_chat_editor_falls_back_to_outer_container(self):
+        class Locator:
+            def __init__(self, present):
+                self.present = present
+                self.first = object()
+
+            async def count(self):
+                return int(self.present)
+
+        locators = {
+            selector: Locator(selector == CHAT_EDITOR_SELECTORS[-1])
+            for selector in CHAT_EDITOR_SELECTORS
+        }
+
+        class Page:
+            def locator(self, selector):
+                return locators[selector]
+
+        editor = await locate_chat_editor(Page())
+
+        self.assertIs(locators[CHAT_EDITOR_SELECTORS[-1]].first, editor)
+
+    async def test_locate_chat_editor_supports_minimal_combined_selector_page(self):
+        fallback = type("Locator", (), {"first": object()})()
+
+        class Page:
+            def locator(self, selector):
+                if selector == CHAT_EDITOR_SELECTOR:
+                    return fallback
+                return object()
+
+        editor = await locate_chat_editor(Page())
+
+        self.assertIs(fallback.first, editor)
 
 
 class FakeTitle:

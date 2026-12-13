@@ -432,13 +432,18 @@ class _FakeEditor:
     def __init__(self):
         self.pressed = []
         self.typed = []
+        self.actions = []
 
     @property
     def first(self):
         return self
 
     async def type(self, value):
+        self.actions.append(f"type:{value}")
         self.typed.append(value)
+
+    async def click(self):
+        self.actions.append("click")
 
     async def inner_text(self):
         # 默认模拟「输入真的进了编辑器」，与真实 Draft.js 行为一致。
@@ -618,6 +623,7 @@ class ExecutorCredentialTests(unittest.IsolatedAsyncioTestCase):
         wait_opened.assert_awaited_once_with(page, ("目标",))
         confirm.assert_awaited_once()
         self.assertEqual(["Enter"], page.editor.pressed)
+        self.assertEqual(["click", "type:消息"], page.editor.actions)
         self.assertTrue(result.success)
         self.assertEqual("complete", result.stage)
         self.assertEqual(DeliveryState.CONFIRMED, result.delivery_state)

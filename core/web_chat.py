@@ -25,6 +25,20 @@ CHAT_EDITOR_SELECTORS = (
     ".messageEditorimChatEditorContainer",
 )
 CHAT_EDITOR_SELECTOR = ", ".join(CHAT_EDITOR_SELECTORS)
+
+
+async def locate_chat_editor(page):
+    """按 CHAT_EDITOR_SELECTORS 优先级返回首个存在的输入框 locator，避免被外层容器抢先匹配。"""
+
+    for selector in CHAT_EDITOR_SELECTORS:
+        locator = page.locator(selector)
+        if hasattr(locator, "count") and await locator.count() > 0:
+            return locator.first if hasattr(locator, "first") else locator
+
+    # 兼容只识别组合选择器的极简 Page，也保留未命中时的原有定位行为。
+    return page.locator(CHAT_EDITOR_SELECTOR).first
+
+
 # 聊天区顶部「当前打开的会话」标题（发送前校验的依据）
 CONVERSATION_HEADER_SELECTOR = ".RightPanelHeadertitle"
 PROFILE_CHAT_HEADER_SELECTOR = ".StackLayoutStackChatHeaderuser"

@@ -12,6 +12,7 @@ from core.web_chat import (
     TargetNotFoundError,
     TargetSearchUnavailableError,
     UserInfoCollector,
+    locate_chat_editor,
     matches_opened_conversation,
     normalize_target_name,
     open_profile_direct_chat,
@@ -169,8 +170,11 @@ class DouyinExecutor:
                             delivery_state=DeliveryState.NOT_SENT,
                         )
                     stage = ExecutionStage.SENDING
-                    editor = page.locator(CHAT_EDITOR_SELECTOR).first
+                    editor = await locate_chat_editor(page)
                     lines = message.splitlines() or [message]
+                    if hasattr(editor, "click"):
+                        # Slate 需要先聚焦真正的可编辑节点，随后输入才会进入编辑器。
+                        await editor.click()
                     for index, line in enumerate(lines):
                         await editor.type(line)
                         if index < len(lines) - 1:
