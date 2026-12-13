@@ -2,6 +2,7 @@ import unittest
 
 from core.tasks import (
     LoginRequiredError,
+    MESSAGE_BUBBLE_STATE_SCRIPT,
     click_first_match,
     confirm_message_sent,
     page_has_login_prompt,
@@ -190,6 +191,25 @@ class MessageBaselineTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIsNone(await read_message_baseline(UnreadablePage()))
 
+    async def test_reads_hashable_bubble_state_snapshots(self):
+        page = FakeDeliveryPage(
+            bubble_states=[
+                [
+                    {"text": "old message", "serverId": " 100 ", "hasFailure": False},
+                    {"text": "pending", "serverId": "-1", "hasFailure": False},
+                ]
+            ]
+        )
+
+        baseline = await read_message_baseline(page)
+
+        self.assertEqual(
+            (("old message", "100", False), ("pending", "-1", False)),
+            baseline,
+        )
+        self.assertIsInstance(hash(baseline), int)
+        self.assertEqual(MESSAGE_BUBBLE_STATE_SCRIPT, page.evaluated[0][0])
+
 
 class ConfirmMessageSentTests(unittest.IsolatedAsyncioTestCase):
     async def test_falls_back_to_last_message_line_without_baseline(self):
@@ -256,6 +276,168 @@ class ConfirmMessageSentTests(unittest.IsolatedAsyncioTestCase):
                 "[盖瑞]今日火花[加一]",
                 timeout=600,
                 baseline=("old message", "oldest message"),
+            )
+
+    async def test_waits_for_real_server_id_after_optimistic_bubble(self):
+        page = FakeDeliveryPage(
+            bubble_states=[
+                [
+                    {"text": "old message", "serverId": "100", "hasFailure": False},
+                    {"text": "刚刚\n今日火花", "serverId": "-1", "hasFailure": False},
+                ],
+                [
+                    {"text": "old message", "serverId": "100", "hasFailure": False},
+                    {
+                        "text": "刚刚\n今日火花",
+                        "serverId": "7718665796843537957",
+                        "hasFailure": False,
+                    },
+                ],
+            ]
+        )
+
+        await confirm_message_sent(
+            page,
+            FakeChatInput(),
+            "[盖瑞]今日火花[加一]",
+            timeout=1200,
+            baseline=(("old message", "100", False),),
+        )
+
+        self.assertEqual(2, len(page.evaluated))
+
+    async def test_times_out_while_bubble_keeps_optimistic_server_id(self):
+        page = FakeDeliveryPage(
+            bubble_states=[
+                [
+                    {"text": "刚刚\n今日火花", "serverId": "-1", "hasFailure": False},
+                ]
+            ]
+        )
+
+        with self.assertRaises(TimeoutError):
+            await confirm_message_sent(
+                page,
+                FakeChatInput(),
+                "[盖瑞]今日火花[加一]",
+                timeout=30,
+                baseline=(("old message", "100", False),),
+            )
+
+    async def test_rejects_failed_bubble_even_with_real_server_id(self):
+        page = FakeDeliveryPage(
+            bubble_states=[
+                [
+                    {
+                        "text": "刚刚\n今日火花",
+                        "serverId": "7718665796843537957",
+                        "hasFailure": True,
+                    },
+                ]
+            ]
+        )
+
+        with self.assertRaises(TimeoutError):
+            await confirm_message_sent(
+                page,
+                FakeChatInput(),
+                "[盖瑞]今日火花[加一]",
+                timeout=30,
+                baseline=(("old message", "100", False),),
+            )
+
+    async def test_confirms_same_text_with_a_new_server_id(self):
+        page = FakeDeliveryPage(
+            bubble_states=[
+                [
+                    {"text": "刚刚\n今日火花", "serverId": "100", "hasFailure": False},
+                    {
+                        "text": "刚刚\n今日火花",
+                        "serverId": "101",
+                        "hasFailure": False,
+                    },
+                ]
+            ]
+        )
+
+        await confirm_message_sent(
+            page,
+            FakeChatInput(),
+            "[盖瑞]今日火花[加一]",
+            timeout=1200,
+            baseline=(("刚刚\n今日火花", "100", False),),
+        )
+
+        self.assertEqual(1, len(page.evaluated))
+
+    async def test_falls_back_to_text_when_server_id_attribute_is_unavailable(self):
+        page = FakeDeliveryPage(
+            bubble_states=[
+                [
+                    {"text": "old message", "serverId": None, "hasFailure": False},
+                    {"text": "刚刚\n今日火花", "serverId": None, "hasFailure": False},
+                ]
+            ]
+        )
+
+        await confirm_message_sent(
+            page,
+            FakeChatInput(),
+            "[盖瑞]今日火花[加一]",
+            timeout=1200,
+            baseline=(("old message", None, False),),
+        )
+
+        self.assertEqual(1, len(page.evaluated))
+
+    async def test_ignores_delayed_history_until_new_message_gets_larger_id(self):
+        latest_id = "7718541185245414954"
+        history_id = "7717737897819096625"
+        sent_id = "7718665796843537957"
+        page = FakeDeliveryPage(
+            bubble_states=[
+                [
+                    {"text": "最新旧消息", "serverId": latest_id, "hasFailure": False},
+                    {"text": "昨天\n今日火花", "serverId": history_id, "hasFailure": False},
+                    {"text": "刚刚\n今日火花", "serverId": "-1", "hasFailure": False},
+                ],
+                [
+                    {"text": "最新旧消息", "serverId": latest_id, "hasFailure": False},
+                    {"text": "昨天\n今日火花", "serverId": history_id, "hasFailure": False},
+                    {"text": "刚刚\n今日火花", "serverId": sent_id, "hasFailure": False},
+                ],
+            ]
+        )
+
+        await confirm_message_sent(
+            page,
+            FakeChatInput(),
+            "[盖瑞]今日火花[加一]",
+            timeout=1200,
+            baseline=(("最新旧消息", latest_id, False),),
+        )
+
+        self.assertEqual(2, len(page.evaluated))
+
+    async def test_times_out_when_only_delayed_history_has_smaller_id(self):
+        latest_id = "7718541185245414954"
+        history_id = "7717737897819096625"
+        page = FakeDeliveryPage(
+            bubble_states=[
+                [
+                    {"text": "最新旧消息", "serverId": latest_id, "hasFailure": False},
+                    {"text": "昨天\n今日火花", "serverId": history_id, "hasFailure": False},
+                ]
+            ]
+        )
+
+        with self.assertRaises(TimeoutError):
+            await confirm_message_sent(
+                page,
+                FakeChatInput(),
+                "[盖瑞]今日火花[加一]",
+                timeout=30,
+                baseline=(("最新旧消息", latest_id, False),),
             )
 
 

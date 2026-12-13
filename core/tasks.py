@@ -89,6 +89,50 @@ MESSAGE_BUBBLE_TEXTS_SCRIPT = """(selector) => {
         .filter(text => text);
 }"""
 
+MESSAGE_BUBBLE_STATE_SCRIPT = """(selector) => {
+    return Array.from(document.querySelectorAll(selector))
+        .map(node => {
+            const serverId = node.getAttribute('data-message-server-id');
+            return {
+                text: (node.innerText || '').trim(),
+                serverId: serverId === null ? null : serverId.trim(),
+                hasFailure: Boolean(node.querySelector(
+                    '[class*="fail"], [class*="Fail"], ' +
+                    '[class*="resend"], [class*="Resend"], ' +
+                    '[class*="retry"], [class*="Retry"]'
+                ))
+            };
+        })
+        .filter(item => item.text);
+}"""
+
+
+def _is_confirmed_server_id(server_id):
+    """判断是否为抖音服务端已经分配的正整数消息 ID。"""
+
+    return (
+        isinstance(server_id, str)
+        and bool(server_id)
+        and server_id.isdigit()
+        and int(server_id) > 0
+    )
+
+
+def _message_bubble_snapshot(result):
+    """把浏览器返回的气泡状态转换为可哈希的不可变快照。"""
+
+    snapshot = []
+    for item in result:
+        server_id = item.get("serverId")
+        if server_id is not None:
+            server_id = server_id.strip()
+        snapshot.append((
+            str(item.get("text") or ""),
+            server_id,
+            bool(item.get("hasFailure")),
+        ))
+    return tuple(snapshot)
+
 
 def visible_message_fragments(message):
     """提取消息在聊天区真正可见的文字。
@@ -105,22 +149,26 @@ def visible_message_fragments(message):
 
 
 async def read_message_baseline(page):
-    """读取发送前所有消息气泡的文本，供发送后识别新出现的消息。
+    """读取发送前的气泡快照，供发送后识别新消息。
 
     抖音的消息列表会复用/重排 DOM 节点，只记最后一条并不可靠；这里记下
-    发送前已有的全部气泡文本，发送后只要出现一条「基线里没有、且包含
-    消息可见片段」的气泡，就能确认本次消息已经渲染。
+    发送前已有的全部气泡文本和服务端 ID。旧版页面 mock 返回纯文本列表时，
+    仍保留原来的文本元组契约。
     """
 
     try:
         result = await page.evaluate(
-            MESSAGE_BUBBLE_TEXTS_SCRIPT, MESSAGE_BUBBLE_SELECTOR
+            MESSAGE_BUBBLE_STATE_SCRIPT, MESSAGE_BUBBLE_SELECTOR
         )
     except Exception:
         return None
     if not isinstance(result, list):
         return None
-    return tuple(str(text) for text in result)
+    if all(isinstance(item, str) for item in result):
+        return tuple(str(text) for text in result)
+    if all(isinstance(item, dict) for item in result):
+        return _message_bubble_snapshot(result)
+    return None
 
 
 async def confirm_message_sent(page, chat_input, message, timeout=15000, baseline=None):
@@ -135,24 +183,66 @@ async def confirm_message_sent(page, chat_input, message, timeout=15000, baselin
         raise RuntimeError("chat input is no longer attached")
 
     if baseline is not None:
-        before = set(baseline)
+        before_texts = {
+            item if isinstance(item, str) else item[0] for item in baseline
+        }
+        before_server_ids = {
+            item[1]
+            for item in baseline
+            if not isinstance(item, str) and item[1] is not None
+        }
+        baseline_supports_server_id = bool(before_server_ids)
+        max_before_server_id = max(
+            (
+                int(server_id)
+                for server_id in before_server_ids
+                if _is_confirmed_server_id(server_id)
+            ),
+            default=None,
+        )
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout / 1000
         while True:
             try:
-                texts = await page.evaluate(
-                    MESSAGE_BUBBLE_TEXTS_SCRIPT, MESSAGE_BUBBLE_SELECTOR
+                result = await page.evaluate(
+                    MESSAGE_BUBBLE_STATE_SCRIPT, MESSAGE_BUBBLE_SELECTOR
                 )
             except Exception:
-                texts = []
-            if isinstance(texts, list) and any(
-                text not in before and any(fragment in text for fragment in fragments)
-                for text in texts
-            ):
-                return
+                result = []
+            if isinstance(result, list):
+                if all(isinstance(item, str) for item in result):
+                    if any(
+                        text not in before_texts
+                        and any(fragment in text for fragment in fragments)
+                        for text in result
+                    ):
+                        return
+                elif all(isinstance(item, dict) for item in result):
+                    bubbles = _message_bubble_snapshot(result)
+                    supports_server_id = baseline_supports_server_id or any(
+                        server_id is not None
+                        for _, server_id, _ in bubbles
+                    )
+                    for text, server_id, has_failure in bubbles:
+                        if has_failure or not any(
+                            fragment in text for fragment in fragments
+                        ):
+                            continue
+                        if supports_server_id:
+                            if (
+                                _is_confirmed_server_id(server_id)
+                                and server_id not in before_server_ids
+                                and (
+                                    max_before_server_id is None
+                                    or int(server_id) > max_before_server_id
+                                )
+                            ):
+                                return
+                        elif text not in before_texts:
+                            return
             if loop.time() >= deadline:
                 raise TimeoutError("sent message did not appear in chat")
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(min(0.5, max(0.0, deadline - loop.time())))
 
     await page.get_by_text(verification_lines[-1], exact=False).last.wait_for(
         state="visible",
