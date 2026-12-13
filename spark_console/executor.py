@@ -13,6 +13,7 @@ from core.web_chat import (
     TargetSearchUnavailableError,
     UserInfoCollector,
     matches_opened_conversation,
+    normalize_target_name,
     select_web_chat_target,
     wait_for_opened_conversation,
 )
@@ -101,7 +102,11 @@ class DouyinExecutor:
                     await page.goto(WEB_CHAT_URL, wait_until="domcontentloaded", timeout=120000)
                     stage = ExecutionStage.SELECTING_TARGET
                     identity = (
-                        await user_info.wait_for(target_sec_uid)
+                        await user_info.wait_for(
+                            target_sec_uid,
+                            # 库里已有历史别名时只需短等；后台响应监听会在选人期间继续捕获。
+                            timeout=3.0 if target_aliases else 15.0,
+                        )
                         if target_sec_uid
                         else None
                     )
@@ -117,7 +122,7 @@ class DouyinExecutor:
                     await select_web_chat_target(
                         page,
                         target,
-                        timeout=45000,
+                        timeout=75000,
                         aliases=aliases,
                         scroll=refresh_targets,
                         discovered=discovered,
@@ -159,7 +164,8 @@ class DouyinExecutor:
                     # 或毫无反应，这两种都不应记成「可能已送达」。
                     read_ok = True
                     try:
-                        typed = (await editor.inner_text()).strip()
+                        # Slate 空编辑器会保留零宽字符，必须按可见内容判断是否为空。
+                        typed = normalize_target_name(await editor.inner_text())
                     except Exception:
                         read_ok = False
                         typed = ""

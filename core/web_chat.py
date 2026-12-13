@@ -14,10 +14,12 @@ WEB_CHAT_URL = "https://www.douyin.com/chat"
 CONVERSATION_ITEM_SELECTOR = ".conversationConversationItemwrapper"
 CONVERSATION_TITLE_SELECTOR = ".conversationConversationItemtitle"
 CONVERSATION_LIST_SELECTOR = ".conversationConversationListwrapper"
-# 输入区：优先直接定位 Draft.js 的可编辑本体，容器作为兜底。
+# 输入区：优先直接定位新版 editor-kit 的可编辑本体，Draft.js 与容器作为兜底。
 # 只给容器时，输入要依赖 Playwright 在容器内部自行寻找可编辑元素，
 # 页面结构一变就可能出现"看起来输入了、其实没进去"。
 CHAT_EDITOR_SELECTORS = (
+    '.messageEditorimChatEditorContainer [contenteditable="true"]',
+    '.editor-kit-container[contenteditable="true"]',
     '[data-e2e="msg-input"] .public-DraftEditor-content',
     '.DraftEditor-root [contenteditable="true"]',
     ".messageEditorimChatEditorContainer",
@@ -49,7 +51,10 @@ _INVISIBLE_CHARACTERS = dict.fromkeys(
 CONVERSATION_SCROLL_MAX_ITEMS = 300
 # 滚动刷新好友快照的硬预算：宁可少读几个，也不能把任务的 180 秒执行超时顶掉。
 CONVERSATION_SCROLL_BUDGET_SECONDS = 20.0
-CONVERSATION_HYDRATION_TIMEOUT_MS = 15000
+# 慢账号的首屏会话列表可能需要 36～39 秒才渲染；快账号一旦出现列表会立即返回。
+CONVERSATION_HYDRATION_TIMEOUT_MS = 45000
+# 调用方预算太小时不额外等待，保留低超时调用和既有测试的响应速度。
+CONVERSATION_HYDRATION_MIN_TIMEOUT_MS = 15000
 
 # 搜索面板冷启动：同一个页面上的第一次输入常常不出结果，清空重搜一轮即可恢复。
 # （2026-09-24 线上实测：第一次 fill 等满 3 秒仍是 0 条，紧接着的第二次 0.5 秒就出。）
@@ -532,10 +537,12 @@ async def _select_web_chat_target(page, target, timeout, aliases, scroll, discov
             await page.wait_for_timeout(150)
 
     rows = await _conversation_rows(page, scroll=False)
-    # 首次进入聊天页时左栏和搜索输入会分别 hydration。只有首屏确实为空时，
-    # 才给生产执行一个短等待；已读到会话则立即选人，避免额外触碰搜索面板。
-    if not rows and timeout >= CONVERSATION_HYDRATION_TIMEOUT_MS:
-        await _wait_for_conversation_rows(page, CONVERSATION_HYDRATION_TIMEOUT_MS)
+    # 首次进入聊天页时左栏和搜索输入会分别 hydration。只有首屏确实为空且
+    # 调用方预算足够时才等待；已读到会话则立即选人，避免额外触碰搜索面板。
+    if not rows and timeout >= CONVERSATION_HYDRATION_MIN_TIMEOUT_MS:
+        await _wait_for_conversation_rows(
+            page, min(timeout, CONVERSATION_HYDRATION_TIMEOUT_MS)
+        )
         rows = await _conversation_rows(page, scroll=False)
     remember(rows)
     for row in rows:

@@ -31,9 +31,21 @@ from spark_console.notify import (
 from spark_console.scheduler import claim_next_due_task, finish_run
 from spark_console.services.accounts import AccountService
 from spark_console.services.audits import AuditService
+from utils.logger import setup_logger
 
 
 logger = logging.getLogger("spark.worker")
+
+
+def configure_worker_logging() -> None:
+    """为 Worker 与执行器挂载统一的终端和文件日志处理器。
+
+    只在 Worker 启动时调用，避免模块导入产生副作用；setup_logger 自身会防止
+    重复挂载。这里不关闭 propagate，确保 assertLogs 等日志捕获机制继续工作。
+    """
+
+    for name in ("spark.worker", "spark_console.executor"):
+        setup_logger(name=name, level=logging.DEBUG)
 
 
 class Worker:
@@ -426,6 +438,7 @@ class Worker:
 
 
 async def run_loop() -> None:
+    configure_worker_logging()
     settings = Settings.from_env(os.environ)
     engine = create_engine_for(settings)
     create_schema(engine)

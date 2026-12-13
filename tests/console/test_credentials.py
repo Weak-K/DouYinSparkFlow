@@ -715,51 +715,102 @@ class ExecutorCredentialTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(DeliveryState.UNCERTAIN, result.delivery_state)
         self.assertFalse(result.safe_to_retry)
 
-    async def test_executor_aborts_before_enter_when_editor_swallowed_the_text(self):
-        """页面吞掉输入时绝不能按 Enter：那样只会发空消息或空转。"""
+    async def test_executor_aborts_before_enter_when_editor_has_no_visible_text(self):
+        """空输入或只剩零宽字符时都绝不能按 Enter。"""
 
-        class _SilentEditor(_FakeEditor):
-            async def inner_text(self):
-                return ""
+        for editor_text in ("", "\u200b", "\u200b\u200c\u200d\u200e\u200f\u2060\ufeff \n"):
+            with self.subTest(editor_text=repr(editor_text)):
+                class _SilentEditor(_FakeEditor):
+                    async def inner_text(self):
+                        return editor_text
 
-        page = _FakeSendingPage()
-        page.editor = _SilentEditor()
-        browser = _FakeBrowser()
+                page = _FakeSendingPage()
+                page.editor = _SilentEditor()
+                browser = _FakeBrowser()
 
-        async def new_page():
-            return page
+                async def new_page():
+                    return page
 
-        browser.context.new_page = new_page
-        async_api = ModuleType("playwright.async_api")
-        async_api.async_playwright = lambda: _FakePlaywrightManager(browser)
-        playwright = ModuleType("playwright")
-        playwright.async_api = async_api
-        core_tasks = ModuleType("core.tasks")
-        core_tasks.read_message_baseline = _baseline_unavailable
-        core_tasks.confirm_message_sent = lambda *_args, **_kwargs: None
+                browser.context.new_page = new_page
+                async_api = ModuleType("playwright.async_api")
+                async_api.async_playwright = lambda: _FakePlaywrightManager(browser)
+                playwright = ModuleType("playwright")
+                playwright.async_api = async_api
+                core_tasks = ModuleType("core.tasks")
+                core_tasks.read_message_baseline = _baseline_unavailable
+                core_tasks.confirm_message_sent = lambda *_args, **_kwargs: None
 
-        async def select_target(*_args, **_kwargs):
-            return "目标"
+                async def select_target(*_args, **_kwargs):
+                    return "目标"
 
-        raw = b'[{"name":"sid","value":"swallowed-marker","domain":".douyin.com","path":"/"}]'
-        with patch.dict(
-            "sys.modules",
-            {
-                "playwright": playwright,
-                "playwright.async_api": async_api,
-                "core.tasks": core_tasks,
-            },
-        ), patch("spark_console.executor.select_web_chat_target", select_target):
-            result = await DouyinExecutor().execute(raw, "目标", "消息")
+                raw = b'[{"name":"sid","value":"swallowed-marker","domain":".douyin.com","path":"/"}]'
+                with patch.dict(
+                    "sys.modules",
+                    {
+                        "playwright": playwright,
+                        "playwright.async_api": async_api,
+                        "core.tasks": core_tasks,
+                    },
+                ), patch("spark_console.executor.select_web_chat_target", select_target):
+                    result = await DouyinExecutor().execute(raw, "目标", "消息")
 
-        # 一个字都没进编辑器，Enter 就绝不能按下。
-        self.assertEqual([], page.editor.pressed)
-        self.assertFalse(result.success)
-        self.assertEqual("message_not_entered", result.error_code)
-        self.assertEqual("sending", result.stage)
-        self.assertEqual(DeliveryState.NOT_SENT, result.delivery_state)
-        self.assertTrue(result.safe_to_retry)
-        self.assertTrue(result.retryable)
+                # 没有可见文字进入编辑器，Enter 就绝不能按下。
+                self.assertEqual([], page.editor.pressed)
+                self.assertFalse(result.success)
+                self.assertEqual("message_not_entered", result.error_code)
+                self.assertEqual("sending", result.stage)
+                self.assertEqual(DeliveryState.NOT_SENT, result.delivery_state)
+                self.assertTrue(result.safe_to_retry)
+                self.assertTrue(result.retryable)
+
+    async def test_executor_shortens_identity_wait_when_historical_aliases_exist(self):
+        for target_aliases, expected_timeout in (((), 15.0), (("历史昵称",), 3.0)):
+            with self.subTest(target_aliases=target_aliases):
+                page = _FakeSendingPage()
+                page.on = lambda *_args: None
+                browser = _FakeBrowser()
+                browser.context.new_page = AsyncMock(return_value=page)
+                collector = type("Collector", (), {})()
+                collector.capture = lambda *_args: None
+                collector.wait_for = AsyncMock(return_value=None)
+                async_api = ModuleType("playwright.async_api")
+                async_api.async_playwright = lambda: _FakePlaywrightManager(browser)
+                playwright = ModuleType("playwright")
+                playwright.async_api = async_api
+                core_tasks = ModuleType("core.tasks")
+                core_tasks.read_message_baseline = _baseline_unavailable
+                core_tasks.confirm_message_sent = AsyncMock()
+
+                with (
+                    patch.dict(
+                        "sys.modules",
+                        {
+                            "playwright": playwright,
+                            "playwright.async_api": async_api,
+                            "core.tasks": core_tasks,
+                        },
+                    ),
+                    patch("spark_console.executor.UserInfoCollector", return_value=collector),
+                    patch(
+                        "spark_console.executor.select_web_chat_target",
+                        new_callable=AsyncMock,
+                        return_value="目标",
+                    ) as select_target,
+                ):
+                    result = await DouyinExecutor().execute(
+                        b'[{"name":"sid","value":"identity-wait-marker","domain":".douyin.com","path":"/"}]',
+                        "目标",
+                        "消息",
+                        target_sec_uid="stable-user-id",
+                        target_aliases=target_aliases,
+                    )
+
+                self.assertTrue(result.success)
+                collector.wait_for.assert_awaited_once_with(
+                    "stable-user-id", timeout=expected_timeout
+                )
+                self.assertEqual(75000, select_target.await_args.kwargs["timeout"])
+                self.assertEqual(target_aliases, select_target.await_args.kwargs["aliases"])
 
     async def test_executor_treats_error_raised_by_enter_as_uncertain(self):
         """Enter 按下后才报错时，不能当成「没发出去」——重试会造成重复消息。"""

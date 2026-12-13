@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -27,7 +28,7 @@ from spark_console.notify import MailSettings
 from spark_console.scheduler import claim_next_due_task, compute_next_run
 from spark_console.services.accounts import AccountService
 from spark_console.services.audits import AuditService
-from spark_console.worker import Worker
+from spark_console.worker import Worker, configure_worker_logging
 
 
 class SchedulerTests(unittest.TestCase):
@@ -173,6 +174,41 @@ def _storage_state() -> dict:
         ],
         "origins": [],
     }
+
+
+class WorkerLoggingTests(unittest.TestCase):
+    def test_configure_worker_logging_attaches_handlers_only_once(self):
+        names = ("spark.worker", "spark_console.executor")
+        previous = {
+            name: (
+                logging.getLogger(name).handlers[:],
+                logging.getLogger(name).level,
+                logging.getLogger(name).propagate,
+            )
+            for name in names
+        }
+        try:
+            for name in names:
+                logging.getLogger(name).handlers.clear()
+
+            configure_worker_logging()
+            counts = {name: len(logging.getLogger(name).handlers) for name in names}
+            for name, count in counts.items():
+                self.assertEqual(2, count)
+                self.assertTrue(logging.getLogger(name).propagate)
+
+            configure_worker_logging()
+            for name, count in counts.items():
+                self.assertEqual(count, len(logging.getLogger(name).handlers))
+        finally:
+            for name, (handlers, level, propagate) in previous.items():
+                target = logging.getLogger(name)
+                for handler in target.handlers:
+                    if handler not in handlers:
+                        handler.close()
+                target.handlers[:] = handlers
+                target.setLevel(level)
+                target.propagate = propagate
 
 
 class WorkerCredentialTests(unittest.IsolatedAsyncioTestCase):

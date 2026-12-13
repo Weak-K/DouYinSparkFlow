@@ -1,13 +1,18 @@
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, call, patch
 
 from core.web_chat import (
+    CHAT_EDITOR_SELECTORS,
+    CHAT_EDITOR_SELECTOR,
+    CONVERSATION_HYDRATION_MIN_TIMEOUT_MS,
+    CONVERSATION_HYDRATION_TIMEOUT_MS,
     CONVERSATION_LIST_SELECTOR,
     SEARCH_RESULT_SELECTOR,
     SEARCH_RESULT_TITLE_SELECTOR,
     AmbiguousTargetError,
     LoginExpiredError,
     TargetNotFoundError,
+    TargetSearchUnavailableError,
     UserInfoCollector,
     collect_web_chat_conversation_names,
     list_visible_web_chat_targets,
@@ -16,6 +21,21 @@ from core.web_chat import (
     select_web_chat_target,
     wait_for_opened_conversation,
 )
+
+
+class WebChatEditorSelectorTests(unittest.TestCase):
+    def test_editor_kit_is_preferred_and_legacy_container_remains_fallback(self):
+        self.assertEqual(
+            (
+                '.messageEditorimChatEditorContainer [contenteditable="true"]',
+                '.editor-kit-container[contenteditable="true"]',
+                '[data-e2e="msg-input"] .public-DraftEditor-content',
+                '.DraftEditor-root [contenteditable="true"]',
+                ".messageEditorimChatEditorContainer",
+            ),
+            CHAT_EDITOR_SELECTORS,
+        )
+        self.assertEqual(", ".join(CHAT_EDITOR_SELECTORS), CHAT_EDITOR_SELECTOR)
 
 
 class FakeTitle:
@@ -193,6 +213,47 @@ class FakeSearchPage:
 
 
 class WebChatSelectionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_conversation_hydration_respects_threshold_and_45_second_cap(self):
+        cases = (
+            (1000, None),
+            (CONVERSATION_HYDRATION_MIN_TIMEOUT_MS, 15000),
+            (30000, 30000),
+            (45000, 45000),
+            (75000, CONVERSATION_HYDRATION_TIMEOUT_MS),
+        )
+        for timeout, hydration_timeout in cases:
+            with self.subTest(timeout=timeout):
+                page = FakeWebChatPage([])
+                with (
+                    patch(
+                        "core.web_chat._conversation_rows",
+                        new_callable=AsyncMock,
+                        return_value=[],
+                    ),
+                    patch(
+                        "core.web_chat._wait_for_visible_search_field",
+                        new_callable=AsyncMock,
+                        return_value=None,
+                    ),
+                    patch(
+                        "core.web_chat._wait_for_conversation_rows",
+                        new_callable=AsyncMock,
+                        return_value=False,
+                    ) as wait_rows,
+                    patch(
+                        "core.web_chat.page_requires_login",
+                        new_callable=AsyncMock,
+                        return_value=False,
+                    ),
+                ):
+                    with self.assertRaises(TargetSearchUnavailableError):
+                        await select_web_chat_target(page, "Target", timeout=timeout)
+
+                expected = [call(page, timeout)]
+                if hydration_timeout is not None:
+                    expected.insert(0, call(page, hydration_timeout))
+                self.assertEqual(expected, wait_rows.await_args_list)
+
     async def test_user_info_collector_maps_stable_id_to_current_aliases(self):
         class Response:
             url = "https://www.douyin.com/aweme/v1/web/im/user/info/?aid=6383"
